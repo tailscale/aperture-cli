@@ -1,12 +1,12 @@
 package pilike
 
 import (
-	"time"
-
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tailscale/aperture-cli/internal/config"
 )
@@ -18,49 +18,57 @@ type provider struct {
 	Name    string  `json:"name"`
 	BaseURL string  `json:"baseUrl"`
 	APIKey  string  `json:"apiKey"`
+	Auth    string  `json:"auth,omitempty"`
 	API     string  `json:"api"`
 	Models  []model `json:"models"`
 }
 
+// registeredProvider pairs a namespaced provider ID with its config for
+// rendering into pi.registerProvider(id, config).
+type registeredProvider struct {
+	ID     string
+	Config provider
+}
+
 // model is one entry in a provider's model list.
 //
-// Every field must be populated. Unlike the models.json path, which fills in
-// defaults for a partial model definition, a provider registered from an
-// extension is used as given: an omitted maxTokens reaches the endpoint as a
-// literal null and Anthropic rejects the request with "max_tokens: expected
-// number, received null". An omitted input list crashes the harness outright,
-// because its --list-models formatter dereferences it without a nil check.
-//
-// reasoning stays false because GET /v1/models reports no thinking
-// capability, and claiming it makes the harness send parameters the model may
-// reject.
+// Token limits and cost are always populated because an omitted maxTokens
+// reaches upstream Pi as a literal null and providers reject it. For variants
+// with InheritCatalogCapabilities unset (upstream Pi), reasoning and input are
+// also populated so --list-models never dereferences nil. Variants with
+// InheritCatalogCapabilities set (Oh My Pi) omit reasoning and input so the
+// harness inherits thinking ladders and vision support from its built-in
+// model catalog.
 type model struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
-	Reasoning     bool     `json:"reasoning"`
-	Input         []string `json:"input"`
+	Reasoning     *bool    `json:"reasoning,omitempty"`
+	Input         []string `json:"input,omitempty"`
 	ContextWindow int      `json:"contextWindow"`
 	MaxTokens     int      `json:"maxTokens"`
 	Cost          cost     `json:"cost"`
 }
 
-// Aperture's provider list carries no token metadata, so every model gets
-// the harness's own documented defaults rather than invented per-model
-// numbers. Users who need different limits can override them per model in
-// models.json.
-// provider.
+// Fallback token limits used when GET /v1/models omits context_window_tokens
+// or max_output_tokens for a model.
 const (
 	defaultContextWindow = 128000
 	defaultMaxTokens     = 16384
 )
 
-// cost is the harness's per-million-token rate block. Aperture reports no
-// pricing, so every rate is zero.
+// cost is the harness's per-million-token rate block (USD per 1M tokens).
 type cost struct {
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`
 	CacheRead  float64 `json:"cacheRead"`
 	CacheWrite float64 `json:"cacheWrite"`
+}
+
+// roundPerMillion converts a USD-per-token rate from Aperture's /v1/models
+// into a USD-per-million-tokens rate rounded to 6 decimal places to avoid
+// IEEE-754 noise such as 0.10000000000000002.
+func roundPerMillion(perToken float64) float64 {
+	return math.Round(perToken*1e12) / 1e6
 }
 
 // namespacedProviderID namespaces the Aperture provider ID so registering it
@@ -80,17 +88,21 @@ func modelRef(providerID, m string) string {
 // baseURL returns the endpoint the harness should call for this backend. The
 // suffix differs per wire protocol: OpenAI-style APIs are rooted at /v1,
 // Anthropic takes the bare host because the harness appends /v1/messages
-// itself, and Vertex needs the project-scoped publisher path that Aperture's
-// router matches.
+// itself, direct Gemini takes /v1beta, Vertex needs the project-scoped
+// publisher path that Aperture's router matches, and Bedrock takes /bedrock.
 func (b backend) baseURL(apertureHost string) string {
 	host := strings.TrimRight(apertureHost, "/")
 	switch b.id {
 	case "anthropic":
 		return host
+	case "gemini":
+		return host + "/v1beta"
 	case "vertex":
 		// The magic _aperture_auto_*_ placeholders are rewritten upstream,
 		// as in internal/clients/opencode/sdk.go.
 		return host + "/v1/projects/_aperture_auto_vertex_project_id_/locations/_aperture_auto_vertex_region_/publishers/google"
+	case "bedrock":
+		return host + "/bedrock"
 	default:
 		return host + "/v1"
 	}
@@ -98,43 +110,118 @@ func (b backend) baseURL(apertureHost string) string {
 
 // buildProvider assembles the harness's provider config for one Aperture
 // provider routed over the given backend.
-func buildProvider(apertureHost string, p config.ProviderInfo, b backend) provider {
+func buildProvider(v Variant, apertureHost string, p config.ProviderInfo, b backend) provider {
 	models := make([]model, len(p.Models))
 	for i, m := range p.Models {
-		models[i] = model{
+		entry := model{
 			ID:            m,
 			Name:          m,
-			Input:         []string{"text"},
-			Reasoning:     false,
 			ContextWindow: defaultContextWindow,
 			MaxTokens:     defaultMaxTokens,
 		}
+		if info, ok := p.ModelInfoFor(m); ok {
+			if info.DisplayName != "" {
+				entry.Name = info.DisplayName
+			}
+			if info.ContextWindow > 0 {
+				entry.ContextWindow = info.ContextWindow
+			}
+			if info.MaxTokens > 0 {
+				entry.MaxTokens = info.MaxTokens
+			}
+			if info.Pricing != nil {
+				entry.Cost = cost{
+					Input:      roundPerMillion(info.Pricing.Input),
+					Output:     roundPerMillion(info.Pricing.Output),
+					CacheRead:  roundPerMillion(info.Pricing.CacheRead),
+					CacheWrite: roundPerMillion(info.Pricing.CacheWrite),
+				}
+			}
+		}
+		if entry.MaxTokens > entry.ContextWindow {
+			entry.MaxTokens = entry.ContextWindow
+		}
+		if !v.InheritCatalogCapabilities {
+			reasoningFalse := false
+			entry.Reasoning = &reasoningFalse
+			entry.Input = []string{"text"}
+		}
+		models[i] = entry
 	}
-	return provider{
+	prov := provider{
 		Name:    "Aperture (" + p.ID + ")",
 		BaseURL: b.baseURL(apertureHost),
 		APIKey:  "not-needed",
 		API:     b.api,
 		Models:  models,
 	}
+	if v.AnthropicAPIKeyAuth && b.api == "anthropic-messages" {
+		prov.Auth = "apiKey"
+	}
+	return prov
+}
+
+// buildProviders assembles provider registrations for every compatible
+// provider on the endpoint so the user can switch providers mid-session via
+// /model without relaunching. The selected provider uses selectedBackend; each
+// sibling uses its highest-priority compatible backend.
+func buildProviders(v Variant, apertureHost string, all []config.ProviderInfo, selected config.ProviderInfo, selectedBackend backend) []registeredProvider {
+	regs := make([]registeredProvider, 0, len(all)+1)
+	seenSelected := false
+	for _, p := range all {
+		if p.ID == selected.ID {
+			regs = append(regs, registeredProvider{
+				ID:     namespacedProviderID(selected.ID),
+				Config: buildProvider(v, apertureHost, selected, selectedBackend),
+			})
+			seenSelected = true
+			continue
+		}
+		if len(p.Models) == 0 {
+			continue
+		}
+		bs := backendsFor(v, p)
+		if len(bs) == 0 {
+			continue
+		}
+		regs = append(regs, registeredProvider{
+			ID:     namespacedProviderID(p.ID),
+			Config: buildProvider(v, apertureHost, p, bs[0]),
+		})
+	}
+	if !seenSelected {
+		regs = append(regs, registeredProvider{
+			ID:     namespacedProviderID(selected.ID),
+			Config: buildProvider(v, apertureHost, selected, selectedBackend),
+		})
+	}
+	return regs
 }
 
 // extensionSource renders the JavaScript extension the harness loads with -e.
-// The provider config is emitted as marshaled JSON so no value needs hand
+// Each provider config is emitted as marshaled JSON so no value needs hand
 // escaping.
-func extensionSource(v Variant, providerID string, prov provider) (string, error) {
-	id, err := json.Marshal(namespacedProviderID(providerID))
-	if err != nil {
-		return "", err
+func extensionSource(v Variant, regs []registeredProvider) (string, error) {
+	var sb strings.Builder
+	sb.WriteString(v.ExtensionHeader)
+	sb.WriteString("export default function (pi) {\n")
+	for _, r := range regs {
+		id, err := json.Marshal(r.ID)
+		if err != nil {
+			return "", err
+		}
+		cfg, err := json.MarshalIndent(r.Config, "  ", "  ")
+		if err != nil {
+			return "", err
+		}
+		sb.WriteString("  pi.registerProvider(")
+		sb.Write(id)
+		sb.WriteString(", ")
+		sb.Write(cfg)
+		sb.WriteString(");\n")
 	}
-	cfg, err := json.MarshalIndent(prov, "  ", "  ")
-	if err != nil {
-		return "", err
-	}
-	return v.ExtensionHeader +
-		"export default function (pi) {\n" +
-		"  pi.registerProvider(" + string(id) + ", " + string(cfg) + ");\n" +
-		"}\n", nil
+	sb.WriteString("}\n")
+	return sb.String(), nil
 }
 
 // extensionGlob matches every extension this package has ever written into a
@@ -183,8 +270,9 @@ const sweepGrace = time.Minute
 // user's saved logins, settings, and session history — breaking --continue
 // and --resume — so instead we inject the provider for one run and leave
 // the harness's own config directory untouched.
-func writeProviderExtension(v Variant, apertureHost string, p config.ProviderInfo, b backend) (string, func(), error) {
-	src, err := extensionSource(v, p.ID, buildProvider(apertureHost, p, b))
+func writeProviderExtension(v Variant, apertureHost string, all []config.ProviderInfo, p config.ProviderInfo, b backend) (string, func(), error) {
+	regs := buildProviders(v, apertureHost, all, p, b)
+	src, err := extensionSource(v, regs)
 	if err != nil {
 		return "", nil, err
 	}
