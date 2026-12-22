@@ -6,9 +6,10 @@
 // it with `-e`, which leaves the user's own config directory (settings,
 // logins, session history) untouched. See extension.go for why.
 //
-// These harnesses speak four wire protocols that Aperture serves: OpenAI Chat
-// Completions, OpenAI Responses, Anthropic Messages, and Google Generative
-// AI (Vertex), so the menu flow is provider, then backend, then model.
+// These harnesses speak wire protocols that Aperture serves — OpenAI Chat
+// Completions, OpenAI Responses, Anthropic Messages, Google Generative AI
+// (direct Gemini and Vertex), and (for variants that support it) Amazon
+// Bedrock Converse — so the menu flow is provider, then backend, then model.
 //
 // Everything that differs between one harness and another lives in Variant.
 // A harness that shares this plugin API belongs here as a Variant rather than
@@ -58,6 +59,21 @@ type Variant struct {
 	// ExtensionHeader is the comment block placed at the top of the
 	// generated extension. It must end in a newline.
 	ExtensionHeader string
+	// SupportsBedrock enables the Amazon Bedrock Converse backend
+	// (bedrock-converse-stream). Oh My Pi skips AWS SigV4 signing when an
+	// apiKey is supplied and routes Converse requests through Aperture;
+	// upstream Pi fails at request time against Aperture and leaves this false.
+	SupportsBedrock bool
+	// AnthropicAPIKeyAuth emits auth: "apiKey" on anthropic-messages
+	// providers. Oh My Pi uses OAuth-style shaping for custom
+	// anthropic-messages providers when auth is omitted.
+	AnthropicAPIKeyAuth bool
+	// InheritCatalogCapabilities omits reasoning and input from generated
+	// model entries so harnesses with a built-in catalog (Oh My Pi) inherit
+	// thinking ladders and vision support by model ID instead of forcing
+	// every model to text-only, non-reasoning. Upstream Pi requires both
+	// fields or crashes on --list-models, so it leaves this false.
+	InheritCatalogCapabilities bool
 }
 
 // Client is a pi-like client. The zero value is not usable; V must be set.
@@ -76,13 +92,12 @@ type backend struct {
 	// endpoints are the Aperture endpoints that satisfy this backend; a
 	// provider matches if it advertises any one of them.
 	endpoints []string
+	// requiresBedrock restricts this backend to variants with SupportsBedrock.
+	requiresBedrock bool
 }
 
 // backends is ordered most-preferred first, which is also the order the
-// backend menu shows. Bedrock is absent on purpose: the
-// bedrock-converse-stream API type loads from a provider definition but
-// fails at request time against Aperture, so offering it would only produce
-// a confusing runtime error.
+// backend menu shows.
 //
 // The IDs are persisted as LaunchState.LastBackendType, so renaming one
 // silently drops every user's recorded launch back to the full menu.
@@ -99,11 +114,18 @@ type backend struct {
 // its Claude models, which fail at the provider once launched. Filtering the
 // model list by family is the remaining fix, and it belongs with the same fix
 // in opencode rather than here.
+//
+// The bedrock backend is gated behind Variant.SupportsBedrock: upstream Pi's
+// bedrock-converse-stream transport fails at request time against Aperture,
+// whereas Oh My Pi skips AWS SigV4 signing when apiKey is set and works
+// against Aperture's /bedrock/model/{model}/converse-stream route.
 var backends = []backend{
 	{id: "openai_responses", displayName: "OpenAI Responses", api: "openai-responses", endpoints: []string{config.EndpointOpenAIResponses}},
 	{id: "anthropic", displayName: "Anthropic Messages", api: "anthropic-messages", endpoints: []string{config.EndpointAnthropicMessages}},
 	{id: "openai_chat", displayName: "OpenAI Chat Completions", api: "openai-completions", endpoints: []string{config.EndpointOpenAIChat}},
+	{id: "gemini", displayName: "Google Gemini", api: "google-generative-ai", endpoints: []string{config.EndpointGemini}},
 	{id: "vertex", displayName: "Google Vertex", api: "google-generative-ai", endpoints: []string{config.EndpointVertexGemini}},
+	{id: "bedrock", displayName: "Amazon Bedrock", api: "bedrock-converse-stream", endpoints: []string{config.EndpointBedrockConverse}, requiresBedrock: true},
 }
 
 // Name implements clients.Client.
@@ -151,7 +173,7 @@ func (c *Client) Menu(g *config.Global) menu.MenuItem {
 }
 
 func (c *Client) providerStep(g *config.Global) menu.Result {
-	provs := compatibleProviders(g.Providers)
+	provs := compatibleProviders(c.V, g.Providers)
 	if len(provs) == 0 {
 		return errorResult("No providers support " + c.V.Name + ".")
 	}
@@ -173,7 +195,7 @@ func (c *Client) providerStep(g *config.Global) menu.Result {
 }
 
 func (c *Client) backendStep(g *config.Global, p config.ProviderInfo) menu.Result {
-	bs := backendsFor(p)
+	bs := backendsFor(c.V, p)
 	if len(bs) == 0 {
 		return errorResult("No compatible backends for " + p.DisplayName() + ".")
 	}
@@ -194,25 +216,51 @@ func (c *Client) backendStep(g *config.Global, p config.ProviderInfo) menu.Resul
 }
 
 func (c *Client) modelStep(g *config.Global, p config.ProviderInfo, b backend) menu.Result {
-	models := fqnModels(p)
-	if len(models) <= 1 {
+	if len(p.Models) <= 1 {
 		var m string
-		if len(models) == 1 {
-			m = models[0]
+		if len(p.Models) == 1 {
+			m = p.ID + "/" + p.Models[0]
 		}
 		return c.launch(g, p, b, m)
 	}
-	items := make([]menu.MenuItem, 0, len(models))
-	for _, m := range models {
+	return menu.Result{Next: c.modelStepMenu(g, p, b, false)}
+}
+
+func (c *Client) modelStepMenu(g *config.Global, p config.ProviderInfo, b backend, showAll bool) *menu.Menu {
+	shown, hiddenCount := orderedPickerModels(p, showAll)
+	items := make([]menu.MenuItem, 0, len(shown)+1)
+	for _, bare := range shown {
+		fqn := p.ID + "/" + bare
 		items = append(items, menu.MenuItem{
-			Label:  m,
-			Action: func() menu.Result { return c.launch(g, p, b, m) },
+			Label:       bare,
+			Description: formatModelDescription(p, bare),
+			Action:      func() menu.Result { return c.launch(g, p, b, fqn) },
 		})
 	}
-	return menu.Result{Next: &menu.Menu{
-		Title: "Choose a default model for " + c.V.Name + " via " + p.DisplayName() + ":",
-		Items: items,
-	}}
+	hint := "[/] Filter  [↑↓/pgup/pgdn] Scroll  [esc] Back"
+	if hiddenCount > 0 {
+		items = append(items, menu.MenuItem{
+			Hidden:   true,
+			Shortcut: "tab",
+			Action:   func() menu.Result { return menu.Result{Replace: c.modelStepMenu(g, p, b, true)} },
+		})
+		hint = fmt.Sprintf("[/] Filter  [tab] Show all %d models (%d non-chat hidden)  [esc] Back", len(p.Models), hiddenCount)
+	} else if showAll && len(p.Models) > 0 {
+		if _, wouldHide := orderedPickerModels(p, false); wouldHide > 0 {
+			items = append(items, menu.MenuItem{
+				Hidden:   true,
+				Shortcut: "tab",
+				Action:   func() menu.Result { return menu.Result{Replace: c.modelStepMenu(g, p, b, false)} },
+			})
+			hint = fmt.Sprintf("[/] Filter  [tab] Hide %d non-chat models  [esc] Back", wouldHide)
+		}
+	}
+	return &menu.Menu{
+		Title:      "Choose a default model for " + c.V.Name + " via " + p.DisplayName() + ":",
+		Items:      items,
+		Hint:       hint,
+		Filterable: true,
+	}
 }
 
 // Spec implements clients.Client.
@@ -231,33 +279,33 @@ func (c *Client) resolve(g *config.Global, provider, model string) (config.Provi
 	if provider != "" {
 		p, ok := g.Provider(provider)
 		if !ok {
-			return config.ProviderInfo{}, backend{}, "", fmt.Errorf("no provider %q; the endpoint offers %s", provider, providerIDs(compatibleProviders(g.Providers)))
+			return config.ProviderInfo{}, backend{}, "", fmt.Errorf("no provider %q; the endpoint offers %s", provider, providerIDs(compatibleProviders(c.V, g.Providers)))
 		}
-		return launchTarget(p, "", model)
+		return launchTarget(c.V, p, "", model)
 	}
 	if last := g.LastLaunch; last.LastClientName == c.V.Name {
-		if p, ok := g.Provider(last.LastProviderID); ok && isCompatible(p) {
+		if p, ok := g.Provider(last.LastProviderID); ok && isCompatible(c.V, p) {
 			if model == "" && slices.Contains(fqnModels(p), last.LastModel) {
 				model = last.LastModel
 			}
-			return launchTarget(p, last.LastBackendType, model)
+			return launchTarget(c.V, p, last.LastBackendType, model)
 		}
 	}
-	provs := compatibleProviders(g.Providers)
+	provs := compatibleProviders(c.V, g.Providers)
 	if len(provs) == 0 {
 		return config.ProviderInfo{}, backend{}, "", fmt.Errorf("no providers support %s", c.V.Name)
 	}
-	return launchTarget(provs[0], "", model)
+	return launchTarget(c.V, provs[0], "", model)
 }
 
 // launchTarget checks that p can serve this client, then picks its backend
 // and model. preferredID is kept when p still serves it, and an empty model
 // becomes p's first model.
-func launchTarget(p config.ProviderInfo, preferredID, model string) (config.ProviderInfo, backend, string, error) {
+func launchTarget(v Variant, p config.ProviderInfo, preferredID, model string) (config.ProviderInfo, backend, string, error) {
 	if len(p.Models) == 0 {
 		return config.ProviderInfo{}, backend{}, "", fmt.Errorf("provider %q lists no models", p.ID)
 	}
-	b, err := launchBackend(p, preferredID)
+	b, err := launchBackend(v, p, preferredID)
 	if err != nil {
 		return config.ProviderInfo{}, backend{}, "", err
 	}
@@ -267,18 +315,18 @@ func launchTarget(p config.ProviderInfo, preferredID, model string) (config.Prov
 	return p, b, model, nil
 }
 
-// launchBackend returns the backend preferredID names when p still serves
-// it, and otherwise the first backend p serves, the most preferred. It
-// errors when p serves none.
-func launchBackend(p config.ProviderInfo, preferredID string) (backend, error) {
-	if b, ok := backendByID(preferredID); ok && providerSupports(p, b) {
+// launchBackend returns the backend preferredID names when v supports it and
+// p still serves it, and otherwise the first backend v and p share, the most
+// preferred. It errors when none match.
+func launchBackend(v Variant, p config.ProviderInfo, preferredID string) (backend, error) {
+	if b, ok := backendByIDForVariant(v, preferredID); ok && providerSupports(p, b) {
 		return b, nil
 	}
-	bs := backendsFor(p)
+	bs := backendsFor(v, p)
 	if len(bs) == 0 {
-		names := make([]string, len(backends))
-		for i, b := range backends {
-			names[i] = b.displayName
+		var names []string
+		for _, b := range variantBackends(v) {
+			names = append(names, b.displayName)
 		}
 		return backend{}, fmt.Errorf("provider %q serves no protocol this client can use; it needs one of: %s", p.ID, strings.Join(names, ", "))
 	}
@@ -304,7 +352,7 @@ func (c *Client) buildSpec(g *config.Global, p config.ProviderInfo, b backend, m
 		bin = c.V.BinaryName
 	}
 
-	extPath, cleanup, err := writeProviderExtension(c.V, g.ApertureHost, p, b)
+	extPath, cleanup, err := writeProviderExtension(c.V, g.ApertureHost, g.Providers, p, b)
 	if err != nil {
 		return clients.LaunchSpec{}, fmt.Errorf("write %s provider extension: %w", c.V.Name, err)
 	}
@@ -366,8 +414,8 @@ func resolveReplay(v Variant, g *config.Global) (config.ProviderInfo, backend, s
 	if !ok {
 		return config.ProviderInfo{}, backend{}, "", false
 	}
-	// The recorded backend must still be one we offer.
-	b, ok := backendByID(g.LastLaunch.LastBackendType)
+	// The recorded backend must still be one this variant offers.
+	b, ok := backendByIDForVariant(v, g.LastLaunch.LastBackendType)
 	if !ok {
 		return config.ProviderInfo{}, backend{}, "", false
 	}
@@ -409,16 +457,16 @@ func (c *Client) QuickSelectLabel(g *config.Global) string {
 	return label
 }
 
-// isCompatible reports whether p can serve this client: it lists a model
-// and advertises a protocol at least one backend speaks.
-func isCompatible(p config.ProviderInfo) bool {
-	return len(p.Models) > 0 && len(backendsFor(p)) > 0
+// isCompatible reports whether p can serve v: it lists a model and advertises
+// a protocol at least one backend supported by v speaks.
+func isCompatible(v Variant, p config.ProviderInfo) bool {
+	return len(p.Models) > 0 && len(backendsFor(v, p)) > 0
 }
 
-func compatibleProviders(all []config.ProviderInfo) []config.ProviderInfo {
+func compatibleProviders(v Variant, all []config.ProviderInfo) []config.ProviderInfo {
 	var out []config.ProviderInfo
 	for _, p := range all {
-		if isCompatible(p) {
+		if isCompatible(v, p) {
 			out = append(out, p)
 		}
 	}
@@ -437,9 +485,23 @@ func providerIDs(provs []config.ProviderInfo) string {
 	return strings.Join(ids, ", ")
 }
 
-func backendsFor(p config.ProviderInfo) []backend {
-	var out []backend
+func variantSupportsBackend(v Variant, b backend) bool {
+	return !b.requiresBedrock || v.SupportsBedrock
+}
+
+func variantBackends(v Variant) []backend {
+	out := make([]backend, 0, len(backends))
 	for _, b := range backends {
+		if variantSupportsBackend(v, b) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func backendsFor(v Variant, p config.ProviderInfo) []backend {
+	var out []backend
+	for _, b := range variantBackends(v) {
 		if providerSupports(p, b) {
 			out = append(out, b)
 		}
@@ -462,6 +524,14 @@ func backendByID(id string) (backend, bool) {
 		return backend{}, false
 	}
 	return backends[idx], true
+}
+
+func backendByIDForVariant(v Variant, id string) (backend, bool) {
+	b, ok := backendByID(id)
+	if !ok || !variantSupportsBackend(v, b) {
+		return backend{}, false
+	}
+	return b, true
 }
 
 func fqnModels(p config.ProviderInfo) []string {

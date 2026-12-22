@@ -143,3 +143,82 @@ func TestProviderInfoSupportsEndpoint(t *testing.T) {
 		t.Error("SupportsEndpoint(/unknown) = true, want false")
 	}
 }
+
+func TestParseProvidersExtractsModelDetails(t *testing.T) {
+	input := []byte(`{
+		"object": "list",
+		"data": [
+			{
+				"id": "claude-opus-5-5",
+				"display_name": "Claude Opus 5.5",
+				"context_window_tokens": 1000000,
+				"max_output_tokens": 128000,
+				"pricing": {
+					"input": "0.00000400",
+					"output": "0.00002000",
+					"input_cache_read": "0.00000020",
+					"input_cache_write": "0.00000500"
+				},
+				"supported_endpoints": ["/v1/messages"],
+				"metadata": {"provider": {"id": "anthropic", "name": "Anthropic", "upstream": "anthropic"}}
+			},
+			{
+				"id": "numeric-pricing",
+				"context_window_tokens": 200000,
+				"max_output_tokens": 64000,
+				"pricing": {"input": 0.000001, "output": 0.000005},
+				"supported_endpoints": ["/v1/messages"],
+				"metadata": {"provider": {"id": "anthropic", "name": "Anthropic", "upstream": "anthropic"}}
+			},
+			{
+				"id": "bad-pricing",
+				"display_name": "Bad Pricing",
+				"pricing": {"input": "not-a-number", "output": "-1"},
+				"supported_endpoints": ["/v1/messages"],
+				"metadata": {"provider": {"id": "anthropic", "name": "Anthropic", "upstream": "anthropic"}}
+			}
+		]
+	}`)
+
+	got, err := ParseProviders(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len(providers) = %d, want 1", len(got))
+	}
+	p := got[0]
+
+	opus, ok := p.ModelInfoFor("claude-opus-5-5")
+	if !ok {
+		t.Fatal("ModelInfoFor(claude-opus-5-5) = false, want true")
+	}
+	wantOpus := ModelInfo{
+		DisplayName:   "Claude Opus 5.5",
+		ContextWindow: 1000000,
+		MaxTokens:     128000,
+		Pricing: &ModelPricing{
+			Input:      0.000004,
+			Output:     0.00002,
+			CacheRead:  0.0000002,
+			CacheWrite: 0.000005,
+		},
+	}
+	if !reflect.DeepEqual(opus, wantOpus) {
+		t.Errorf("opus ModelInfo = %#v, want %#v", opus, wantOpus)
+	}
+
+	num, ok := p.ModelInfoFor("numeric-pricing")
+	if !ok || num.Pricing == nil || num.Pricing.Input != 0.000001 || num.Pricing.Output != 0.000005 {
+		t.Errorf("numeric-pricing ModelInfo = %#v, %v", num, ok)
+	}
+
+	bad, ok := p.ModelInfoFor("bad-pricing")
+	if !ok || bad.DisplayName != "Bad Pricing" || bad.Pricing != nil {
+		t.Errorf("bad-pricing ModelInfo = %#v, %v (want nil Pricing)", bad, ok)
+	}
+
+	if _, ok := p.ModelInfoFor("missing"); ok {
+		t.Error("ModelInfoFor(missing) = true, want false")
+	}
+}
