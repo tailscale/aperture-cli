@@ -1744,3 +1744,58 @@ func TestQuitMsgWithAnErrorStillQuits(t *testing.T) {
 		t.Errorf("cmd() = %T, want tea.QuitMsg", cmd())
 	}
 }
+
+func TestFilterableMenu_SearchAndViewport(t *testing.T) {
+	var picked string
+	items := make([]menu.MenuItem, 0, 30)
+	for _, name := range []string{"gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "gemini-2.5-pro"} {
+		n := name
+		items = append(items, menu.MenuItem{
+			Label:       n,
+			Description: "1M ctx",
+			Action:      func() menu.Result { picked = n; return menu.Result{} },
+		})
+	}
+	for i := range 26 {
+		n := fmt.Sprintf("extra-model-%02d", i)
+		items = append(items, menu.MenuItem{
+			Label:  n,
+			Action: func() menu.Result { picked = n; return menu.Result{} },
+		})
+	}
+	m := &model{
+		g:      &config.Global{},
+		step:   stepMenu,
+		width:  100,
+		height: 18,
+	}
+	m.resetStack(&menu.Menu{
+		Title:      "Models",
+		Items:      items,
+		Filterable: true,
+	})
+
+	// Tall Filterable menu scrolls and shows a down indicator instead of overflowing.
+	view := m.viewMenu()
+	if !strings.Contains(view, "↓ ") || !strings.Contains(view, "more") {
+		t.Errorf("expected scroll indicator in tall view:\n%s", view)
+	}
+
+	// Press "/" then type "4 neon" and press Enter.
+	_, _ = m.updateMenu(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	for _, r := range "4 neon" {
+		if r == ' ' {
+			_, _ = m.updateMenu(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+		} else {
+			_, _ = m.updateMenu(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	filteredView := m.viewMenu()
+	if !strings.Contains(filteredView, "gemini-4-neon") || strings.Contains(filteredView, "gemini-2.5-pro") {
+		t.Errorf("filtered view did not narrow to gemini-4-neon:\n%s", filteredView)
+	}
+	_, _ = m.updateMenu(tea.KeyMsg{Type: tea.KeyEnter})
+	if picked != "gemini-4-neon" {
+		t.Errorf("picked = %q, want gemini-4-neon", picked)
+	}
+}

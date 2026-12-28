@@ -61,3 +61,18 @@ func TestYoloArgs(t *testing.T) {
 		t.Errorf("YoloArgs = %v, want %v", variant.YoloArgs, want)
 	}
 }
+
+// TestOMPFeatures pins the pilike Variant capabilities that Oh My Pi supports
+// beyond upstream Pi: Bedrock Converse, Anthropic API-key request shaping, and
+// catalog capability inheritance for reasoning and vision.
+func TestOMPFeatures(t *testing.T) {
+	if !variant.SupportsBedrock {
+		t.Error("SupportsBedrock = false, want true")
+	}
+	if !variant.AnthropicAPIKeyAuth {
+		t.Error("AnthropicAPIKeyAuth = false, want true")
+	}
+	if !variant.InheritCatalogCapabilities {
+		t.Error("InheritCatalogCapabilities = false, want true")
+	}
+}

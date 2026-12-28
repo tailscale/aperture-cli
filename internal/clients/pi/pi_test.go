@@ -62,3 +62,17 @@ func TestNoYoloArgs(t *testing.T) {
 		t.Errorf("YoloArgs = %v, want none; Pi has no approval flag to skip", variant.YoloArgs)
 	}
 }
+
+// TestPiConservativeDefaults pins that upstream Pi keeps Bedrock disabled and
+// emits explicit reasoning/input fields rather than omitting them.
+func TestPiConservativeDefaults(t *testing.T) {
+	if variant.SupportsBedrock {
+		t.Error("SupportsBedrock = true, want false for upstream Pi")
+	}
+	if variant.AnthropicAPIKeyAuth {
+		t.Error("AnthropicAPIKeyAuth = true, want false for upstream Pi")
+	}
+	if variant.InheritCatalogCapabilities {
+		t.Error("InheritCatalogCapabilities = true, want false for upstream Pi")
+	}
+}

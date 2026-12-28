@@ -82,8 +82,9 @@ type model struct {
 	stack []*menu.Menu
 	// Per-menu cursor positions, one per stack entry.
 	cursors []int
-
-	// Input step state.
+	// Active filter state for the top menu when top.Filterable is true.
+	filtering   bool
+	filter      textField
 	inputTitle  string
 	inputPrompt string
 	input       textField
@@ -812,6 +813,10 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	cursor := m.cursor()
 
+	if m.filtering && top.Filterable {
+		return m.updateMenuFilter(msg, top, cursor)
+	}
+
 	switch msg.String() {
 	case "ctrl+c":
 		return m, m.quitCmd()
@@ -825,6 +830,11 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.ClearScreen
 
 	case "esc":
+		if top.Filterable && m.filter.value != "" {
+			m.clearFilter()
+			m.snapCursorVisible(top)
+			return m, nil
+		}
 		if top.OnBack != nil {
 			if cmd := top.OnBack(); cmd != nil {
 				return m, cmd
@@ -838,6 +848,12 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.popOne()
 		return m, tea.ClearScreen
 
+	case "/":
+		if top.Filterable {
+			m.filtering = true
+			return m, nil
+		}
+
 	case "up", "k":
 		visible, _, _ := m.menuLayout(top)
 		if p := visiblePos(visible, cursor); p > 0 {
@@ -849,6 +865,22 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		visible, _, _ := m.menuLayout(top)
 		if p := visiblePos(visible, cursor); p >= 0 && p < len(visible)-1 {
 			m.setCursor(visible[p+1])
+		}
+		return m, nil
+
+	case "pgup":
+		visible, _, _ := m.menuLayout(top)
+		if p := visiblePos(visible, cursor); p > 0 {
+			step := max(m.viewportRows(top)-2, 1)
+			m.setCursor(visible[max(p-step, 0)])
+		}
+		return m, nil
+
+	case "pgdown":
+		visible, _, _ := m.menuLayout(top)
+		if p := visiblePos(visible, cursor); p >= 0 && p < len(visible)-1 {
+			step := max(m.viewportRows(top)-2, 1)
+			m.setCursor(visible[min(p+step, len(visible)-1)])
 		}
 		return m, nil
 
@@ -874,33 +906,110 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "enter":
 		return m.activate(cursor)
+	}
 
-	default:
-		s := msg.String()
-		if len(s) != 1 {
-			return m, nil
+	s := msg.String()
+	// Explicit Shortcut wins over auto-assigned tokens (supports named keys
+	// like "tab" as well as single characters like "d" or "s").
+	// Hidden items are allowed: the root menu registers Settings and
+	// Install-agents as hidden Shortcut-only rows.
+	for i, it := range top.Items {
+		if it.Disabled {
+			continue
 		}
-		// Single-char shortcut (explicit Shortcut wins over auto-assigned
-		// tokens so e.g. "d" on the endpoints menu always deletes).
-		// Hidden items are allowed: the root menu registers Settings and
-		// Install-agents as hidden Shortcut-only rows.
-		for i, it := range top.Items {
-			if it.Disabled {
-				continue
-			}
-			if it.Shortcut != "" && it.Shortcut == s {
-				return m.activate(i)
-			}
+		if it.Shortcut != "" && it.Shortcut == s {
+			return m.activate(i)
 		}
-		// Auto-assigned or explicit-Digit token.
-		tokens := assignTokens(top.Items)
-		for i, tok := range tokens {
-			if tok != "" && tok == s {
-				return m.activate(i)
-			}
+	}
+	if len(s) != 1 {
+		return m, nil
+	}
+	// Auto-assigned or explicit-Digit token.
+	visible, _, _ := m.menuLayout(top)
+	tokens := assignTokens(top.Items)
+	for _, i := range visible {
+		if tokens[i] != "" && tokens[i] == s {
+			return m.activate(i)
 		}
 	}
 	return m, nil
+}
+
+func (m *model) updateMenuFilter(msg tea.KeyMsg, top *menu.Menu, cursor int) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		return m, m.quitCmd()
+	case "esc":
+		m.clearFilter()
+		m.snapCursorVisible(top)
+		return m, nil
+	case "enter":
+		visible, _, _ := m.menuLayout(top)
+		if len(visible) == 0 {
+			return m, nil
+		}
+		if visiblePos(visible, cursor) < 0 {
+			cursor = visible[0]
+		}
+		m.filtering = false
+		return m.activate(cursor)
+	case "up":
+		visible, _, _ := m.menuLayout(top)
+		if p := visiblePos(visible, cursor); p > 0 {
+			m.setCursor(visible[p-1])
+		}
+		return m, nil
+	case "down":
+		visible, _, _ := m.menuLayout(top)
+		if p := visiblePos(visible, cursor); p >= 0 && p < len(visible)-1 {
+			m.setCursor(visible[p+1])
+		}
+		return m, nil
+	case "pgup":
+		visible, _, _ := m.menuLayout(top)
+		if p := visiblePos(visible, cursor); p > 0 {
+			step := max(m.viewportRows(top)-2, 1)
+			m.setCursor(visible[max(p-step, 0)])
+		}
+		return m, nil
+	case "pgdown":
+		visible, _, _ := m.menuLayout(top)
+		if p := visiblePos(visible, cursor); p >= 0 && p < len(visible)-1 {
+			step := max(m.viewportRows(top)-2, 1)
+			m.setCursor(visible[min(p+step, len(visible)-1)])
+		}
+		return m, nil
+	case "tab":
+		for i, it := range top.Items {
+			if !it.Disabled && it.Shortcut == "tab" {
+				return m.activate(i)
+			}
+		}
+		return m, nil
+	case "backspace":
+		m.filter.backspace()
+		m.snapCursorVisible(top)
+		return m, nil
+	default:
+		m.filter.insert(msg)
+		m.snapCursorVisible(top)
+		return m, nil
+	}
+}
+
+func (m *model) clearFilter() {
+	m.filtering = false
+	m.filter.reset()
+}
+
+func (m *model) snapCursorVisible(top *menu.Menu) {
+	visible, _, _ := m.menuLayout(top)
+	if len(visible) == 0 {
+		return
+	}
+	if visiblePos(visible, m.cursor()) < 0 {
+		m.setCursor(visible[0])
+	}
 }
 
 func (m *model) activate(idx int) (tea.Model, tea.Cmd) {
@@ -931,6 +1040,7 @@ func (m *model) applyResult(res menu.Result) (tea.Model, tea.Cmd) {
 		m.popOne()
 		return m, tea.ClearScreen
 	case res.Replace != nil:
+		m.clearFilter()
 		if len(m.stack) > 0 {
 			m.stack[len(m.stack)-1] = res.Replace
 			m.cursors[len(m.cursors)-1] = 0
@@ -940,6 +1050,7 @@ func (m *model) applyResult(res menu.Result) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.ClearScreen
 	case res.Next != nil:
+		m.clearFilter()
 		m.stack = append(m.stack, res.Next)
 		m.cursors = append(m.cursors, 0)
 		return m, tea.ClearScreen
@@ -1164,22 +1275,78 @@ func (m *model) viewMenu() string {
 	tokens := assignTokens(top.Items)
 	visible, twoCols, half := m.menuLayout(top)
 
-	plains := make(map[int]string, len(visible))
-	styleds := make(map[int]string, len(visible))
+	if top.Filterable && (m.filtering || m.filter.value != "") {
+		count := fmt.Sprintf("(%d matches)", len(visible))
+		if len(visible) == 1 {
+			count = "(1 match)"
+		}
+		if m.filtering {
+			sb.WriteString("  " + selectedStyle.Render("Filter: ") + m.filter.value + "█  " + dimStyle.Render(count) + "\n\n")
+		} else {
+			sb.WriteString("  " + dimStyle.Render("Filter: "+m.filter.value+"  "+count+"  (/ to edit, esc to clear)") + "\n\n")
+		}
+	}
+
+	if len(visible) == 0 && top.Filterable && m.filter.value != "" {
+		sb.WriteString(dimStyle.Render("  No models match " + fmt.Sprintf("%q", m.filter.value) + "."))
+		sb.WriteString("\n")
+	}
+
+	// Compute aligned label padding for Filterable single-column menus so
+	// metadata descriptions line up neatly.
+	labelPad := 0
+	if top.Filterable && !twoCols {
+		for _, i := range visible {
+			if l := len(top.Items[i].Label); l > labelPad && top.Items[i].Description != "" {
+				labelPad = l
+			}
+		}
+		if labelPad > 44 {
+			labelPad = 44
+		}
+	}
+
+	// Viewport slicing for tall single-column Filterable menus.
+	start, end := 0, len(visible)
+	if top.Filterable && !twoCols {
+		maxRows := m.viewportRows(top)
+		if maxRows > 0 && len(visible) > maxRows {
+			pos := visiblePos(visible, cursor)
+			if pos < 0 {
+				pos = 0
+			}
+			start = pos - maxRows/2
+			if start < 0 {
+				start = 0
+			}
+			if start+maxRows > len(visible) {
+				start = len(visible) - maxRows
+			}
+			end = start + maxRows
+		}
+	}
+
+	renderSlice := visible[start:end]
+	plains := make(map[int]string, len(renderSlice))
+	styleds := make(map[int]string, len(renderSlice))
 	maxW := 0
-	for _, i := range visible {
+	for _, i := range renderSlice {
 		it := top.Items[i]
 		tok := tokens[i]
 		if tok == "" {
 			tok = " "
 		}
+		gap := "  "
+		if labelPad > 0 && it.Description != "" && len(it.Label) < labelPad {
+			gap = strings.Repeat(" ", labelPad-len(it.Label)+2)
+		}
 		plain := fmt.Sprintf("  [%s] %s", tok, it.Label)
 		if it.Description != "" {
-			plain += "  " + it.Description
+			plain += gap + it.Description
 		}
 		styled := fmt.Sprintf("  [%s] %s", tok, it.Label)
 		if it.Description != "" {
-			styled += "  " + dimStyle.Render(it.Description)
+			styled += gap + dimStyle.Render(it.Description)
 		}
 		if it.Disabled {
 			styled = dimStyle.Render(styled)
@@ -1195,7 +1362,7 @@ func (m *model) viewMenu() string {
 
 	if twoCols {
 		colWidth := maxW + 4
-		for r := 0; r < half; r++ {
+		for r := range half {
 			li := visible[r]
 			sb.WriteString(styleds[li])
 			sb.WriteString(strings.Repeat(" ", colWidth-len(plains[li])))
@@ -1206,12 +1373,20 @@ func (m *model) viewMenu() string {
 			sb.WriteString("\n")
 		}
 	} else {
-		for _, i := range visible {
+		if start > 0 {
+			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ↑ %d more", start)))
+			sb.WriteString("\n")
+		}
+		for _, i := range renderSlice {
 			sb.WriteString(styleds[i])
 			sb.WriteString("\n")
 			if top.Items[i].Digit == menu.DigitZero {
 				sb.WriteString("\n")
 			}
+		}
+		if end < len(visible) {
+			sb.WriteString(dimStyle.Render(fmt.Sprintf("  ↓ %d more", len(visible)-end)))
+			sb.WriteString("\n")
 		}
 	}
 	sb.WriteString("\n")
@@ -1227,16 +1402,54 @@ func (m *model) viewMenu() string {
 	return sb.String()
 }
 
+// viewportRows returns how many list rows fit inside the terminal height for
+// a Filterable menu, or 0 when terminal height is unknown.
+func (m *model) viewportRows(top *menu.Menu) int {
+	if m.height <= 0 {
+		return 0
+	}
+	chrome := 8
+	if top.Preamble != "" {
+		chrome += strings.Count(top.Preamble, "\n") + 2
+	}
+	if m.filtering || m.filter.value != "" {
+		chrome += 2
+	}
+	return max(m.height-chrome, 6)
+}
+
+func menuItemMatchesFilter(it menu.MenuItem, query string) bool {
+	terms := strings.Fields(strings.ToLower(query))
+	if len(terms) == 0 {
+		return true
+	}
+	hay := strings.ToLower(it.Label + " " + it.Description)
+	for _, term := range terms {
+		if !strings.Contains(hay, term) {
+			return false
+		}
+	}
+	return true
+}
+
 // menuLayout decides the visible order and column layout for a menu. visible
-// lists the Items indices that render, skipping hidden rows. twoCols is true
-// when the terminal is wide and the list long enough for two columns. half is
-// the row count in each column, len(visible) rounded up and halved. When
-// twoCols is false, half is unused.
+// lists the Items indices that render, skipping hidden rows (and non-matching
+// rows when a Filterable menu has an active query). twoCols is true when the
+// terminal is wide and the list long enough for two columns. half is the row
+// count in each column, len(visible) rounded up and halved. When twoCols is
+// false, half is unused.
 func (m *model) menuLayout(top *menu.Menu) (visible []int, twoCols bool, half int) {
 	visible = make([]int, 0, len(top.Items))
 	hasZero := false
+	filterQuery := ""
+	if top.Filterable {
+		filterQuery = m.filter.value
+	}
 	for i, it := range top.Items {
 		if it.Hidden {
+			continue
+		}
+		if filterQuery != "" && !menuItemMatchesFilter(it, filterQuery) {
 			continue
 		}
 		if it.Digit == menu.DigitZero {
@@ -1244,7 +1457,7 @@ func (m *model) menuLayout(top *menu.Menu) (visible []int, twoCols bool, half in
 		}
 		visible = append(visible, i)
 	}
-	if m.width < 80 || len(visible) < 10 || hasZero {
+	if top.Filterable || m.width < 80 || len(visible) < 10 || hasZero {
 		return visible, false, 0
 	}
 	tokens := assignTokens(top.Items)
@@ -1412,18 +1625,21 @@ func (m *model) popOne() {
 	if len(m.stack) <= 1 {
 		return
 	}
+	m.clearFilter()
 	m.stack = m.stack[:len(m.stack)-1]
 	m.cursors = m.cursors[:len(m.cursors)-1]
 }
 
 func (m *model) popToRoot() {
 	if len(m.stack) > 1 {
+		m.clearFilter()
 		m.stack = m.stack[:1]
 		m.cursors = m.cursors[:1]
 	}
 }
 
 func (m *model) resetStack(root *menu.Menu) {
+	m.clearFilter()
 	m.stack = []*menu.Menu{root}
 	m.cursors = []int{0}
 }
@@ -1443,6 +1659,7 @@ func (m *model) refreshBridgesMenu() {
 }
 
 func (m *model) refreshMenuByTitle(title string, next *menu.Menu) {
+	m.clearFilter()
 	for i := len(m.stack) - 1; i >= 0; i-- {
 		if m.stack[i].Title != title {
 			continue

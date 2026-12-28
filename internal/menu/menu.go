@@ -55,6 +55,10 @@ type Menu struct {
 	Preamble string
 	Items    []MenuItem
 	Hint     string
+	// Filterable enables interactive "/" substring filtering, single-column
+	// aligned layout, and vertical viewport scrolling for long lists such as
+	// model pickers.
+	Filterable bool
 	// OnBack, when non-nil, overrides the default "pop stack one level"
 	// behavior on Esc. Returning a nil tea.Cmd simply stays on this menu.
 	OnBack func() tea.Cmd
